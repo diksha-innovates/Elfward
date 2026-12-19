@@ -1,5 +1,6 @@
 #include <exception>
 #include <iostream>
+#include <optional>
 #include <string>
 
 #include "elfward/checks.hpp"
@@ -14,9 +15,22 @@ namespace {
 void usage(std::ostream& os) {
     os << "elfward " << ELFWARD_VERSION << " - check ELF64 binaries for hardening flags\n\n"
        << "usage:\n"
-       << "  elfward check <file ...>   report PIE and NX for each file\n"
+       << "  elfward check <file ...>   report the protections of each file\n"
        << "  elfward version\n\n"
-       << "exit codes: 0 all protections present, 1 something is missing, 2 usage or parse error\n";
+       << "exit codes: 0 all protections present, 1 something is missing\n"
+       << "or could not be confirmed, 2 usage or parse error\n";
+}
+
+// The path comes from the file being checked, so control characters are masked
+// to keep it from sending escape sequences to the terminal.
+std::string describe(const std::optional<std::string>& path) {
+    const elfward::SearchPath result = elfward::check_search_path(path);
+    if (result == elfward::SearchPath::NotSet) return "not set";
+    std::string text = *path;
+    for (char& c : text) {
+        if (c < 0x20 || c > 0x7e) c = '?';
+    }
+    return (result == elfward::SearchPath::Risky ? "risky: " : "set: ") + text;
 }
 
 int cmd_check(int count, char** paths) {
@@ -28,10 +42,22 @@ int cmd_check(int count, char** paths) {
             const elfward::ElfFile elf = elfward::parse_elf_file(path);
             const elfward::Pie pie = elfward::check_pie(elf);
             const elfward::Nx nx = elfward::check_nx(elf);
+            const elfward::Relro relro = elfward::check_relro(elf);
+            const elfward::SymbolCheck canary = elfward::check_canary(elf);
+            const elfward::SymbolCheck fortify = elfward::check_fortify(elf);
             std::cout << path << "\n"
-                      << "  PIE  " << elfward::to_string(pie) << "\n"
-                      << "  NX   " << elfward::to_string(nx) << "\n";
-            weak = weak || elfward::is_weak(pie) || elfward::is_weak(nx);
+                      << "  PIE      " << elfward::to_string(pie) << "\n"
+                      << "  NX       " << elfward::to_string(nx) << "\n"
+                      << "  RELRO    " << elfward::to_string(relro) << "\n"
+                      << "  Canary   " << elfward::to_string(canary) << "\n"
+                      << "  FORTIFY  " << elfward::to_string(fortify) << "\n"
+                      << "  RPATH    " << describe(elf.rpath) << "\n"
+                      << "  RUNPATH  " << describe(elf.runpath) << "\n";
+            weak = weak || elfward::is_weak(pie) || elfward::is_weak(nx) ||
+                   elfward::is_weak(relro) || elfward::is_weak(canary) ||
+                   elfward::is_weak(fortify) ||
+                   elfward::is_weak(elfward::check_search_path(elf.rpath)) ||
+                   elfward::is_weak(elfward::check_search_path(elf.runpath));
         } catch (const std::exception& e) {
             std::cerr << "elfward: " << path << ": " << e.what() << "\n";
             errors = true;

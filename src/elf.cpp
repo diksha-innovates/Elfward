@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <utility>
 
 namespace elfward {
 namespace {
@@ -10,6 +11,10 @@ namespace {
 constexpr std::size_t kEhdrSize = 64;
 constexpr std::size_t kPhdrSize = 56;
 constexpr std::size_t kDynSize = 16;
+constexpr std::size_t kShdrSize = 64;
+constexpr std::size_t kSymSize = 24;
+constexpr std::uint8_t kSymTypeFile = 4;    // STT_FILE: names a source file
+constexpr std::size_t kMaxSymbolName = 64;  // longer names are skipped
 constexpr std::uint16_t kPnXnum = 0xffff;  // real count is stored elsewhere
 
 // The only code that touches the input bytes. Values are assembled byte by
@@ -100,11 +105,123 @@ std::vector<DynamicEntry> read_dynamic(const Reader& r, const ProgramHeader& ph)
     throw ParseError("dynamic section has no DT_NULL terminator");
 }
 
+// A string table's place in the file. Only built from a range that was checked.
+struct StringTable {
+    std::uint64_t offset = 0;
+    std::uint64_t size = 0;
+};
+
+// Reads the NUL-terminated string at `index`. Stops early, returning nullopt,
+// once the string is longer than `max_length`.
+std::optional<std::string> read_string(const Reader& r, const StringTable& table,
+                                       std::uint64_t index, std::uint64_t max_length) {
+    std::string out;
+    for (std::uint64_t i = index; i < table.size; ++i) {
+        const char c = static_cast<char>(r.u8(table.offset + i));
+        if (c == '\0') return out;
+        if (out.size() == max_length) return std::nullopt;
+        out += c;
+    }
+    throw ParseError("string extends past the end of its table");
+}
+
+struct SectionHeader {
+    std::uint32_t type = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t size = 0;
+    std::uint32_t link = 0;
+    std::uint64_t entsize = 0;
+};
+
+std::vector<SectionHeader> read_sections(const Reader& r) {
+    const std::uint64_t shoff = r.u64(40);
+    std::vector<SectionHeader> out;
+    if (shoff == 0) return out;
+    if (r.u16(58) != kShdrSize) throw ParseError("unexpected section header entry size");
+
+    // A count too large for the header is stored in the first section's size.
+    r.require(shoff, kShdrSize, "section header table");
+    std::uint64_t count = r.u16(60);
+    if (count == 0) count = r.u64(shoff + 32);
+    if (count > r.size() / kShdrSize) {
+        throw ParseError("section header table extends past the end of the file");
+    }
+    r.require(shoff, count * kShdrSize, "section header table");
+
+    out.reserve(static_cast<std::size_t>(count));
+    for (std::uint64_t i = 0; i < count; ++i) {
+        const std::uint64_t at = shoff + i * kShdrSize;
+        SectionHeader sh;
+        sh.type = r.u32(at + 4);
+        sh.offset = r.u64(at + 24);
+        sh.size = r.u64(at + 32);
+        sh.link = r.u32(at + 40);
+        sh.entsize = r.u64(at + 56);
+        out.push_back(sh);
+    }
+    return out;
+}
+
+// Symbols may share one string, so a small file can describe a huge amount of
+// text. Skipping long names keeps the work proportional to the file size, and
+// the names the checks look for are all short.
+void read_symbols(const Reader& r, const std::vector<SectionHeader>& sections,
+                  const SectionHeader& table, std::vector<Symbol>& out) {
+    if (table.entsize != kSymSize) throw ParseError("unexpected symbol table entry size");
+    r.require(table.offset, table.size, "symbol table");
+    if (table.link >= sections.size() || sections[table.link].type != kShtStrtab) {
+        throw ParseError("symbol table has no string table");
+    }
+    const StringTable names{sections[table.link].offset, sections[table.link].size};
+    r.require(names.offset, names.size, "symbol string table");
+
+    for (std::uint64_t i = 0; i < table.size / kSymSize; ++i) {
+        const std::uint64_t at = table.offset + i * kSymSize;
+        const std::uint32_t name_index = r.u32(at);
+        if (name_index == 0 || (r.u8(at + 4) & 0xf) == kSymTypeFile) continue;
+        std::optional<std::string> name = read_string(r, names, name_index, kMaxSymbolName);
+        if (!name) continue;
+        name->resize(std::min(name->find('@'), name->size()));
+        if (!name->empty()) out.push_back({std::move(*name), r.u16(at + 6) == 0});
+    }
+}
+
+// The dynamic section gives its string table as a memory address. This finds
+// the file bytes that PT_LOAD maps there.
+StringTable dynamic_strings(const Reader& r, const ElfFile& elf) {
+    const auto address = elf.dynamic_value(kDtStrtab);
+    const auto size = elf.dynamic_value(kDtStrsz);
+    if (!address || !size) throw ParseError("dynamic section has no string table");
+    for (const ProgramHeader& ph : elf.segments) {
+        if (ph.type != kPtLoad || *address < ph.vaddr) continue;
+        const std::uint64_t delta = *address - ph.vaddr;
+        if (delta >= ph.filesz) continue;
+        if (*size > ph.filesz - delta) break;
+        r.require(ph.offset, ph.filesz, "loadable segment");
+        return {ph.offset + delta, *size};
+    }
+    throw ParseError("dynamic string table is not inside a loadable segment");
+}
+
+std::optional<std::string> read_dynamic_string(const Reader& r, const ElfFile& elf,
+                                               std::int64_t tag) {
+    const auto index = elf.dynamic_value(tag);
+    if (!index) return std::nullopt;
+    return read_string(r, dynamic_strings(r, elf), *index, r.size());
+}
+
 }  // namespace
 
 bool ElfFile::has_segment(std::uint32_t segment_type) const {
     return std::any_of(segments.begin(), segments.end(),
                        [&](const ProgramHeader& ph) { return ph.type == segment_type; });
+}
+
+std::optional<std::uint64_t> ElfFile::dynamic_value(std::int64_t tag) const {
+    const auto it = std::find_if(dynamic.rbegin(), dynamic.rend(),
+                                 [&](const DynamicEntry& d) { return d.tag == tag; });
+    if (it == dynamic.rend()) return std::nullopt;
+    return it->value;
 }
 
 ElfFile parse_elf(const std::uint8_t* data, std::size_t size) {
@@ -124,6 +241,19 @@ ElfFile parse_elf(const std::uint8_t* data, std::size_t size) {
         if (seen_dynamic) throw ParseError("more than one dynamic segment");
         seen_dynamic = true;
         elf.dynamic = read_dynamic(r, ph);
+    }
+    elf.rpath = read_dynamic_string(r, elf, kDtRpath);
+    elf.runpath = read_dynamic_string(r, elf, kDtRunpath);
+
+    const std::vector<SectionHeader> sections = read_sections(r);
+    bool seen_symtab = false;
+    bool seen_dynsym = false;
+    for (const SectionHeader& sh : sections) {
+        if (sh.type != kShtSymtab && sh.type != kShtDynsym) continue;
+        bool& seen = sh.type == kShtSymtab ? seen_symtab : seen_dynsym;
+        if (seen) throw ParseError("more than one symbol table of the same type");
+        seen = true;
+        read_symbols(r, sections, sh, elf.symbols);
     }
     return elf;
 }
