@@ -1,0 +1,154 @@
+#include "elfward/elf.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+
+namespace elfward {
+namespace {
+
+constexpr std::size_t kEhdrSize = 64;
+constexpr std::size_t kPhdrSize = 56;
+constexpr std::size_t kDynSize = 16;
+constexpr std::uint16_t kPnXnum = 0xffff;  // real count is stored elsewhere
+
+// The only code that touches the input bytes. Values are assembled byte by
+// byte, so alignment and host endianness do not matter.
+class Reader {
+public:
+    Reader(const std::uint8_t* data, std::size_t size) : data_(data), size_(size) {}
+
+    std::size_t size() const { return size_; }
+
+    // Written as a subtraction so a huge offset or length cannot wrap around.
+    void require(std::uint64_t offset, std::uint64_t length, const char* what) const {
+        if (offset > size_ || length > size_ - offset) {
+            throw ParseError(std::string(what) + " extends past the end of the file");
+        }
+    }
+
+    std::uint8_t u8(std::uint64_t offset) const {
+        return static_cast<std::uint8_t>(little_endian(offset, 1));
+    }
+    std::uint16_t u16(std::uint64_t offset) const {
+        return static_cast<std::uint16_t>(little_endian(offset, 2));
+    }
+    std::uint32_t u32(std::uint64_t offset) const {
+        return static_cast<std::uint32_t>(little_endian(offset, 4));
+    }
+    std::uint64_t u64(std::uint64_t offset) const { return little_endian(offset, 8); }
+
+private:
+    std::uint64_t little_endian(std::uint64_t offset, unsigned width) const {
+        require(offset, width, "field");
+        std::uint64_t value = 0;
+        for (unsigned i = 0; i < width; ++i) {
+            value |= static_cast<std::uint64_t>(data_[offset + i]) << (8 * i);
+        }
+        return value;
+    }
+
+    const std::uint8_t* data_;
+    std::size_t size_;
+};
+
+void check_ident(const Reader& r) {
+    if (r.size() < 4 || r.u8(0) != 0x7f || r.u8(1) != 'E' || r.u8(2) != 'L' || r.u8(3) != 'F') {
+        throw ParseError("not an ELF file");
+    }
+    r.require(0, 16, "ELF identification");
+    if (r.u8(4) != 2) throw ParseError("not a 64-bit ELF file");
+    if (r.u8(5) != 1) throw ParseError("not a little-endian ELF file");
+    if (r.u8(6) != 1) throw ParseError("unknown ELF version");
+}
+
+std::vector<ProgramHeader> read_segments(const Reader& r) {
+    const std::uint64_t phoff = r.u64(32);
+    const std::uint16_t phentsize = r.u16(54);
+    const std::uint16_t phnum = r.u16(56);
+
+    std::vector<ProgramHeader> out;
+    if (phnum == 0) return out;
+    if (phnum == kPnXnum) throw ParseError("extended program header count is not supported");
+    if (phentsize != kPhdrSize) throw ParseError("unexpected program header entry size");
+    r.require(phoff, std::uint64_t{phnum} * kPhdrSize, "program header table");
+
+    out.reserve(phnum);
+    for (std::uint64_t i = 0; i < phnum; ++i) {
+        const std::uint64_t at = phoff + i * kPhdrSize;
+        ProgramHeader ph;
+        ph.type = r.u32(at);
+        ph.flags = r.u32(at + 4);
+        ph.offset = r.u64(at + 8);
+        ph.vaddr = r.u64(at + 16);
+        ph.filesz = r.u64(at + 32);
+        ph.memsz = r.u64(at + 40);
+        out.push_back(ph);
+    }
+    return out;
+}
+
+std::vector<DynamicEntry> read_dynamic(const Reader& r, const ProgramHeader& ph) {
+    r.require(ph.offset, ph.filesz, "dynamic section");
+    std::vector<DynamicEntry> out;
+    for (std::uint64_t i = 0; i < ph.filesz / kDynSize; ++i) {
+        const std::uint64_t at = ph.offset + i * kDynSize;
+        const DynamicEntry entry{static_cast<std::int64_t>(r.u64(at)), r.u64(at + 8)};
+        if (entry.tag == kDtNull) return out;
+        out.push_back(entry);
+    }
+    throw ParseError("dynamic section has no DT_NULL terminator");
+}
+
+}  // namespace
+
+bool ElfFile::has_segment(std::uint32_t segment_type) const {
+    return std::any_of(segments.begin(), segments.end(),
+                       [&](const ProgramHeader& ph) { return ph.type == segment_type; });
+}
+
+ElfFile parse_elf(const std::uint8_t* data, std::size_t size) {
+    const Reader r(data, size);
+    check_ident(r);
+    r.require(0, kEhdrSize, "ELF header");
+
+    ElfFile elf;
+    elf.type = r.u16(16);
+    elf.machine = r.u16(18);
+    elf.entry = r.u64(24);
+    elf.segments = read_segments(r);
+
+    bool seen_dynamic = false;
+    for (const ProgramHeader& ph : elf.segments) {
+        if (ph.type != kPtDynamic) continue;
+        if (seen_dynamic) throw ParseError("more than one dynamic segment");
+        seen_dynamic = true;
+        elf.dynamic = read_dynamic(r, ph);
+    }
+    return elf;
+}
+
+ElfFile parse_elf_file(const std::string& path) {
+    std::error_code ec;
+    // Opening a FIFO would block and reading a directory is meaningless.
+    if (!std::filesystem::is_regular_file(path, ec)) throw ParseError("not a regular file");
+    const std::uintmax_t size = std::filesystem::file_size(path, ec);
+    std::ifstream in(path, std::ios::binary);
+    if (ec || !in) throw ParseError("cannot open file");
+
+    // Check the magic first so a large non-ELF file is not read into memory.
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(std::min<std::uintmax_t>(size, 16)));
+    const auto fill = [&](std::size_t from) {
+        const auto want = static_cast<std::streamsize>(bytes.size() - from);
+        in.read(reinterpret_cast<char*>(bytes.data()) + from, want);
+        if (in.gcount() != want) throw ParseError("cannot read file");
+    };
+    fill(0);
+    check_ident(Reader(bytes.data(), bytes.size()));
+    const std::size_t have = bytes.size();
+    bytes.resize(static_cast<std::size_t>(size));
+    fill(have);
+    return parse_elf(bytes.data(), bytes.size());
+}
+
+}  // namespace elfward
